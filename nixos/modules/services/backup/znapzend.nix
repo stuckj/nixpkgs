@@ -175,6 +175,103 @@ let
             default = "1G";
             example = "128M";
           };
+
+          command = lib.mkOption {
+            # singleLineStr: this becomes a `key=value` line in the generated
+            # backup-set file, so a newline would corrupt it.
+            type = lib.types.singleLineStr;
+            default = "mbuffer";
+            example = "/run/current-system/sw/bin/mbuffer";
+            description = ''
+              The {command}`mbuffer` executable to use. By default the bare name
+              `mbuffer` is used (resolved via `PATH`) so that the same value also
+              works on non-NixOS or differently-versioned remote destinations.
+              Override this to point at a specific path or wrapper.
+            '';
+          };
+
+          params = lib.mkOption {
+            # singleLineStr: written as a `mbuffer_param=...` line; a newline
+            # would corrupt the generated backup-set file.
+            type = lib.types.singleLineStr;
+            default = "";
+            example = "-R 10M";
+            description = ''
+              Extra arguments passed to every {command}`mbuffer` invocation, in
+              addition to znapzend's built-in ones and the buffer size. For
+              example, `-R 10M` rate-limits each stream to 10 MiB/s. Maps to the
+              znapzend `mbuffer_param` backup-set property.
+
+              Requires a znapzend version that supports the `mbuffer_param`
+              property (see {option}`services.znapzend.maxConcurrentSends` for
+              the version/packaging note).
+            '';
+          };
+
+          # Source-side (local) mbuffer. The flat options above set the general
+          # mbuffer that drives the destination(s) (and the source only in
+          # port-to-port mode); this opt-in block enables a *local* mbuffer on
+          # the sending host. It is the only way to get a buffer / hard rate cap
+          # on the sender when the destination transits SSH (port = null), where
+          # the general mbuffer never reaches the source. Writes the znapzend
+          # src_mbuffer* properties.
+          src = {
+            enable = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Whether to run a {command}`mbuffer` stage locally on the sending
+                host, ahead of the SSH / {command}`zfs send` pipe. Independent of
+                the general {option}`services.znapzend.zetup.<name>.mbuffer.enable`
+                above (which governs the destination). Enable this for a local
+                buffer and/or a hard local send-rate cap (see
+                {option}`services.znapzend.zetup.<name>.mbuffer.src.params`) over
+                SSH transport, where the general mbuffer cannot reach the sender.
+              '';
+            };
+
+            command = lib.mkOption {
+              # singleLineStr: becomes a `src_mbuffer=...` line in the generated
+              # backup-set file, so a newline would corrupt it.
+              type = lib.types.singleLineStr;
+              default = "mbuffer";
+              example = "/run/current-system/sw/bin/mbuffer";
+              description = ''
+                The {command}`mbuffer` executable for the local source stage
+                (a path or wrapper). Maps to the znapzend `src_mbuffer` property.
+              '';
+            };
+
+            size = lib.mkOption {
+              type = mbufferSizeType;
+              default = "1G";
+              example = "1G";
+              description = ''
+                Buffer size for the local source {command}`mbuffer`. Supports the
+                units b, k, M, G. Maps to the znapzend `src_mbuffer_size` property.
+              '';
+            };
+
+            params = lib.mkOption {
+              # singleLineStr: written as a `src_mbuffer_param=...` line.
+              type = lib.types.singleLineStr;
+              default = "";
+              example = "-R 75M";
+              description = ''
+                Extra arguments for the local source {command}`mbuffer`, e.g.
+                `-R 75M` for a hard local send-rate cap of 75 MiB/s. Maps to the
+                znapzend `src_mbuffer_param` property (which itself falls back to
+                the general
+                {option}`services.znapzend.zetup.<name>.mbuffer.params` when
+                unset).
+
+                The `src_mbuffer_param` property requires a znapzend version that
+                supports it (see {option}`services.znapzend.maxConcurrentSends`
+                for the version/packaging note); `src_mbuffer` and
+                `src_mbuffer_size` work with any znapzend.
+              '';
+            };
+          };
         };
 
         presnap = lib.mkOption {
@@ -297,10 +394,10 @@ let
     with srcCfg;
     {
       enabled = onOff enable;
-      # mbuffer is not referenced by its full path to accommodate non-NixOS systems or differing mbuffer versions between source and target
+      # mbuffer.command defaults to the bare name (not a full path) to accommodate non-NixOS systems or differing mbuffer versions between source and target
       mbuffer =
         with mbuffer;
-        if enable then "mbuffer" + lib.optionalString (port != null) ":${toString port}" else "off";
+        if enable then command + lib.optionalString (port != null) ":${toString port}" else "off";
       mbuffer_size = mbuffer.size;
       post_znap_cmd = nullOff postsnap;
       pre_znap_cmd = nullOff presnap;
@@ -310,6 +407,18 @@ let
       tsformat = timestampFormat;
       zend_delay = toString sendDelay;
     }
+    // lib.optionalAttrs (mbuffer.enable && mbuffer.params != "") {
+      mbuffer_param = mbuffer.params;
+    }
+    // lib.optionalAttrs mbuffer.src.enable (
+      {
+        src_mbuffer = mbuffer.src.command;
+        src_mbuffer_size = mbuffer.src.size;
+      }
+      // lib.optionalAttrs (mbuffer.src.params != "") {
+        src_mbuffer_param = mbuffer.src.params;
+      }
+    )
     // lib.foldr (a: b: a // b) { } (map mkDestAttrs (builtins.attrValues destinations));
 
   files = lib.mapAttrs' (
@@ -372,6 +481,30 @@ in
         type = lib.types.bool;
         default = false;
         description = "Automatically create the destination dataset if it does not exist.";
+      };
+
+      # NOTE: this option and `mbuffer.params`/`mbuffer.command` require a
+      # znapzend release that supports `--maxConcurrentSends` and the
+      # `mbuffer_param` property. They are passed to znapzend only when set away
+      # from their defaults, so existing configs are unaffected; but `pkgs.znapzend`
+      # must be bumped to such a release before anyone enables them, or setting
+      # `maxConcurrentSends > 0` will make the daemon fail to start (unknown CLI
+      # option). Keep this module change paired with the package bump.
+      maxConcurrentSends = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 0;
+        example = 1;
+        description = ''
+          Limit the number of send/receive processes running at the same time
+          across all backup sets. `0` (the default) means unlimited. Set to `1`
+          to serialize sends (run them strictly one at a time), which dedicates
+          bandwidth to each stream, avoids a single network hiccup failing all
+          transfers at once, and reduces concurrent write load on the
+          destination pool.
+
+          Requires a znapzend version that supports the `--maxConcurrentSends`
+          option; `pkgs.znapzend` must be new enough before this is set above 0.
+        '';
       };
 
       zetup = lib.mkOption {
@@ -512,6 +645,9 @@ in
                 "--loglevel=${cfg.logLevel}"
                 (lib.optionalString cfg.noDestroy "--nodestroy")
                 (lib.optionalString cfg.autoCreation "--autoCreation")
+                (lib.optionalString (
+                  cfg.maxConcurrentSends > 0
+                ) "--maxConcurrentSends=${toString cfg.maxConcurrentSends}")
                 (lib.optionalString (cfg.mailErrorSummaryTo != "") "--mailErrorSummaryTo=${cfg.mailErrorSummaryTo}")
                 (lib.optionalString (
                   enabledFeatures != [ ]
