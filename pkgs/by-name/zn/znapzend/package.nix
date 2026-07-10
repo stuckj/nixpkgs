@@ -41,7 +41,18 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "znapzend";
-  version = "0.23.2";
+  # PLACEHOLDER BUMP — finalize before opening the nixpkgs PR.
+  # The znapzend NixOS module in this change adds options (maxConcurrentSends,
+  # mbuffer.params, mbuffer.src.params) that need znapzend features merged
+  # upstream in #706/#707/#708 but NOT yet in any tagged release — the newest
+  # tag v0.23.6 predates them. Before opening the PR:
+  #   1. set `version` to the first release that includes those merges
+  #      (0.23.7 or whatever oetiker tags next), and
+  #   2. replace `hash = lib.fakeHash` with the real source hash: run
+  #      `nix-build -A znapzend` once — the fake hash makes it fail and print
+  #      the correct `sha256-…`, which you paste in below.
+  # See the matching NOTE in nixos/modules/services/backup/znapzend.nix.
+  version = "0.23.6"; # TODO: bump to the release containing #707/#708
 
   src = fetchFromGitHub {
     owner = "oetiker";
@@ -50,7 +61,7 @@ stdenv.mkDerivation (finalAttrs: {
     # confusing fetchFromGitHub. Working around this by prefixing
     # with `refs/tags/`.
     tag = "v${finalAttrs.version}";
-    hash = "sha256-UvaYzzV+5mZAAwSSMzq4fjCu/mzjeSyQdwQRTZGNktM=";
+    hash = lib.fakeHash; # TODO: real hash for the bumped tag (see note above)
   };
 
   outputs = [
